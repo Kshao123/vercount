@@ -1,6 +1,6 @@
-import { createClient } from "redis"
+import { createClient } from "@redis/client"
 
-export const redis =  await createClient({ url: process.env.REDIS_URL }).connect();
+export const redis = await createClient({ url: process.env.REDIS_URL, RESP: 2 }).connect();
 
 // 定义清空 Redis 数据库的函数
 async function flushRedis() {
@@ -12,7 +12,7 @@ async function flushRedis() {
 		console.error('清空 Redis 数据库时出错:', error);
 	} finally {
 		// 关闭 Redis 连接
-		await redis.quit();
+		await redis.close();
 	}
 }
 

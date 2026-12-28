@@ -1,63 +1,40 @@
-// import { kv } from "@vercel/kv";
-import kv from '@/storage';
-import logger from "@/lib/logger";
 import {
-  getBusuanziPagePVData,
-  getBusuanziSitePVData,
+  EXPIRATION_TIME,
   getBusuanziSiteUVData,
 } from "@/lib/get-busuanzi-data";
+import logger from "@/lib/logger";
+import { getRedis } from "@/storage";
 
-export async function getSiteUVBeforeData(host: string, path: string, protocol: string) {
-  const siteKey = `site_uv_live:${host}`;
-  const siteUV = await kv.get(siteKey);
-  if (!siteUV) {
-    logger.debug(`site_uv not found for host: ${protocol}//${host}${path}`);
-    const siteUVData = await getBusuanziSiteUVData(host, path, protocol);
-    const siteUV = siteUVData ? siteUVData : 0;
-    // console.log(`site_uv_data: ${siteUVData}, site_uv: ${siteUV}`);
-    return Number(siteUV);
-  } else {
-    // console.log(`site_uv: ${siteUV}`);
-    logger.debug(
-      `site_uv found for host: ${protocol}//${host}${path}, site_uv: ${siteUV}`,
-    );
-    return Number(siteUV);
-  }
+const pendingUV = new Map<string, Promise<number>>();
+
+// Preserve a concurrent sync, including one that replaced a legacy empty string.
+const fillUV = `
+  local current = redis.call('GET', KEYS[1])
+  if current and current ~= '' then return current end
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return ARGV[1]
+`;
+
+async function cacheSiteUV(key: string, host: string, protocol: string) {
+  const uv = await getBusuanziSiteUVData(host, protocol).catch((error) => {
+    logger.error("Failed to load site UV", String(error));
+    return 0;
+  });
+  const redis = await getRedis();
+  const stored = await redis.eval(fillUV, {
+    keys: [key],
+    arguments: [String(uv), String(EXPIRATION_TIME)],
+  });
+  return Number(stored);
 }
 
-export async function getSitePVBeforeData(host: string, path: string, protocol: string) {
-  const siteKey = `site_pv_live:${host}`;
-  const sitePV = await kv.get(siteKey);
-  if (!sitePV) {
-    logger.debug(`site_pv not found for host: ${protocol}//${host}${path}`);
-    const sitePVData = await getBusuanziSitePVData(host, protocol);
-    const sitePV = sitePVData ? sitePVData : 0;
-    logger.debug(`site_pv_data: ${sitePVData}, site_pv: ${sitePV}`);
-    return Number(sitePV);
-  } else {
-    logger.debug(
-      `site_pv found for host: ${protocol}//${host}${path}, site_pv: ${sitePV}`,
+export function loadSiteUV(key: string, host: string, protocol: string) {
+  let pending = pendingUV.get(key);
+  if (!pending) {
+    pending = cacheSiteUV(key, host, protocol).finally(() =>
+      pendingUV.delete(key),
     );
-    return Number(sitePV);
+    pendingUV.set(key, pending);
   }
-}
-
-export async function getPagePVBeforeData(host: string, path: string, protocol: string) {
-  const pageKey = `live_page_pv:${host}${path}`;
-  const pagePV = await kv.get(pageKey);
-  logger.debug(`page_pv: ${pagePV}, page_key: ${pageKey}`);
-
-  if (!pagePV) {
-    logger.debug(`page_pv not found for host: ${protocol}//${host}${path}`);
-    const pagePVData = await getBusuanziPagePVData(host, path, protocol);
-    const pagePV = pagePVData ? pagePVData : 0;
-    // console.log(`page_pv_data: ${pagePVData}, page_pv: ${pagePV}`);
-    return Number(pagePV);
-  } else {
-    // console.log(`page_pv: ${pagePV}`);
-    logger.debug(
-      `page_pv found for host: ${protocol}//${host}${path}, page_pv: ${pagePV}`,
-    );
-    return Number(pagePV);
-  }
+  return pending;
 }

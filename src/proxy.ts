@@ -21,7 +21,7 @@ export const config = {
   matcher: "/null",
 };
 
-export default async function middleware(request: NextRequest) {
+export default async function proxy(request: NextRequest) {
   const ip = "127.0.0.1";
   // const ip = request.ip ?? "127.0.0.1";
   const ua = request.headers.get("user-agent")?.toLowerCase() || "unknown";

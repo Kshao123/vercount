@@ -1,130 +1,121 @@
-import { NextRequest } from "next/server";
-import kv from "@/storage";
-import logger from "@/lib/logger";
+import type { NextRequest } from "next/server";
 import { EXPIRATION_TIME_POST } from "@/lib/get-busuanzi-data";
-import { createClient } from "redis";
+import logger from "@/lib/logger";
+import { getRedis } from "@/storage";
+
+export const maxDuration = 300;
+
+const expiration = { type: "EX", value: EXPIRATION_TIME_POST } as const;
 
 enum HandleTypes {
-  REMOVE = 10,
-  DELETE = 20,
-  UPDATE = 30,
-  GET = 40,
   GET_SETS = 41,
-  GET_ALL = 49,
   SET = 50,
   SET_ALL = 51,
   SET_ALL_EX = 52,
 }
 
-interface HandleRedisType {
+interface RedisRequest {
   type: HandleTypes;
+  REDIS_URL?: string;
   REDIS_KEY?: string;
-  REDIS_URL: string;
-  redisData?: Record<string, any>;
+  REDIS_VALUE?: string | number;
+  redisData?: Record<string, string | number>;
+  cursor?: string | number;
 }
 
-async function handleSetRedis(
-  type: HandleTypes,
-  redisData: HandleRedisType["redisData"],
-) {
-  if (!redisData) {
-    throw new Error("handleSetRedis: redisData is missing");
-  }
-
-  switch (type) {
-    case HandleTypes.SET: {
-      await kv.set(redisData.REDIS_KEY, redisData.REDIS_VALUE, { EX: EXPIRATION_TIME_POST });
-      break;
-    }
-    case HandleTypes.SET_ALL: {
-      await kv.mSet(redisData);
-      break;
-    }
-    case HandleTypes.SET_ALL_EX: {
-      logger.debug("handleSetRedis: setAllEx");
-
-      const multi = kv.multi();
-      for (const [key, value] of Object.entries(redisData)) {
-        multi.set(key, value, { EX: EXPIRATION_TIME_POST });
-      }
-      try {
-        const res = await multi.exec();
-        logger.info("handleSetRedis: redisData: res", res);
-      } catch (error) {
-        throw new Error(`handleSetRedis: in batch exec -> ${error}`);
-      }
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-async function scanSet(key: string, redis: any) {
-  let cursor = 0;
-  const ips = [];
-  do {
-    const { cursor: nextCursor, members } = await redis.sScan(key, cursor, { count: 1000 });
-    cursor = nextCursor;
-    ips.push(...members);
-  } while (cursor !== 0);
-
-  return ips;
-}
-
-async function batchGetSets(key: string) {
+async function readVisitors(key?: string, cursor?: string | number) {
   try {
-    const redis = await createClient({ url: process.env.REDIS_URL }).connect();
-    const ips = await scanSet(key, redis);
-    redis.disconnect();
-    return ips;
+    if (typeof key !== "string") throw new TypeError("Invalid argument type");
+    const redis = await getRedis();
+    const options = { COUNT: 1000 };
+    if (cursor !== undefined) {
+      const page = await redis.sScan(key, String(cursor), options);
+      return { ips: page.members, cursor: page.cursor, success: true };
+    }
+
+    // Calls without a cursor retain the original, complete response.
+    const ips: string[] = [];
+    let next = "0";
+    const deadline = Date.now() + (maxDuration - 30) * 1000;
+    do {
+      if (Date.now() >= deadline) throw new Error("Redis scan timed out");
+      const page = await redis.sScan(key, next, options);
+      ips.push(...page.members);
+      next = page.cursor;
+    } while (next !== "0");
+    return { ips, success: true };
   } catch (error) {
     throw new Error(`【batchGetSets】key: ${key}; Error ${error}`);
   }
 }
 
-const isProduction = process.env.NODE_ENV === "production";
+function checkValue(value: unknown): asserts value is string | number {
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new TypeError("Invalid argument type");
+  }
+}
+
+function mSetData(data: Record<string, string | number>) {
+  // The previous client accepted string pairs or a string map for MSET.
+  if (Array.isArray(data)) {
+    const pairs = data.flat();
+    if (!pairs.length) return {};
+    if (pairs.every((value) => typeof value === "string")) return pairs;
+  } else if (Object.values(data).every((value) => typeof value === "string")) {
+    return data as Record<string, string>;
+  }
+  throw new TypeError("Invalid argument type");
+}
 
 export async function POST(request: NextRequest) {
-  const data = await request.json();
-  const { REDIS_URL, type } = (data || {}) as HandleRedisType;
-
-  if (isProduction && (!REDIS_URL || REDIS_URL !== process.env.REDIS_URL)) {
-    logger.error(`Missing params REDIS_URL =>【POST】REDIS_URL: ${REDIS_URL}; process.env.REDIS_URL: ${process.env.REDIS_URL}`);
+  const data: RedisRequest = (await request.json()) ?? {};
+  if (
+    process.env.NODE_ENV === "production" &&
+    (!data.REDIS_URL || data.REDIS_URL !== process.env.REDIS_URL)
+  ) {
     return Response.json(
       { error: "Missing params REDIS_URL" },
       { status: 403 },
     );
   }
 
+  const { type, REDIS_KEY, REDIS_VALUE, redisData, cursor } = data;
   try {
-    logger.info(`current processing -->`, type);
-
     switch (type) {
+      case HandleTypes.GET_SETS:
+        return Response.json(await readVisitors(REDIS_KEY, cursor));
       case HandleTypes.SET: {
-        await handleSetRedis(type, data);
+        if (typeof REDIS_KEY !== "string")
+          throw new TypeError("Invalid argument type");
+        checkValue(REDIS_VALUE);
+        const redis = await getRedis();
+        await redis.set(REDIS_KEY, REDIS_VALUE, { expiration });
         break;
       }
-      case HandleTypes.SET_ALL: {
-        await handleSetRedis(type, data.redisData);
-        break;
-      }
+      case HandleTypes.SET_ALL:
       case HandleTypes.SET_ALL_EX: {
-        await handleSetRedis(type, data.redisData);
+        if (!redisData) throw new Error("handleSetRedis: redisData is missing");
+        const redis = await getRedis();
+        if (type === HandleTypes.SET_ALL) {
+          await redis.mSet(mSetData(redisData));
+          break;
+        }
+        const multi = redis.multi();
+        try {
+          for (const [key, value] of Object.entries(redisData)) {
+            checkValue(value);
+            multi.set(key, value, { expiration });
+          }
+          await multi.exec();
+        } catch (error) {
+          throw new Error(`handleSetRedis: in batch exec -> ${error}`);
+        }
         break;
       }
-      case HandleTypes.GET_SETS: {
-        const ips = await batchGetSets(data.REDIS_KEY);
-        return Response.json({ ips, success: true });
-      }
-      default:
-        break;
     }
-  } catch (error: any) {
-    logger.error(`${error.name}: ${error.message}`);
+    return Response.json({ success: true, message: "OK" });
+  } catch (error) {
+    logger.error("Redis request failed", type, String(error));
     return Response.json({ error: `Server Error: ${error}` }, { status: 500 });
-  } finally {
-    logger.info(`processing finished -->`, type);
   }
-  return Response.json({ success: true, message: "OK" });
 }

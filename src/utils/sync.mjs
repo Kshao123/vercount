@@ -45,19 +45,22 @@ async function syncFilesToGist(originSiteUvData, siteIps) {
 }
 
 async function getCurrentSiteIps() {
-  try {
+  const ips = new Set();
+  let cursor = "0";
+  do {
     const response = await redisHandler({
       type: 41,
       REDIS_KEY: `site_uv:${host}`,
+      cursor,
     });
-
-    console.log(response, "getCurrentSiteIps");
-
-    return response?.ips;
-  } catch (error) {
-    console.error(error, "getCurrentSiteIps");
-    process.exit(1);
-  }
+    if (!response?.success || !Array.isArray(response.ips)) {
+      throw new Error("Failed to read site IPs from Redis");
+    }
+    for (const ip of response.ips) ips.add(ip);
+    // Older deployments return the complete set without a cursor.
+    cursor = String(response.cursor ?? "0");
+  } while (cursor !== "0");
+  return Array.from(ips);
 }
 
 async function getOriginSiteUvDate() {

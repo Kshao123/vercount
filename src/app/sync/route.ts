@@ -1,14 +1,16 @@
 import { NextResponse, type NextRequest } from "next/server";
-import logger from "@/lib/logger";
 import syncBusuanziData from "@/lib/sync-busuanzi-data";
 
-// sync to busuanzi
+export const maxDuration = 30;
+
 export async function POST(request: NextRequest) {
   const data = await request.json();
-  const { host, path, protocol, isFirstUser } = data || {};
-  logger.info("sync busuanzi data", data);
+  const { host, path, protocol, isFirstUser } = data ?? {};
 
-  await syncBusuanziData(host, path, protocol, isFirstUser);
+  // The response acknowledges the request even if upstream reporting fails.
+  if (host && path && protocol) {
+    await syncBusuanziData(host, path, protocol, isFirstUser);
+  }
 
   return NextResponse.json({
     message: "sync busuanzi data successfully",
