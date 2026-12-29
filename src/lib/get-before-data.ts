@@ -2,7 +2,7 @@ import {
   EXPIRATION_TIME,
   getBusuanziSiteUVData,
 } from "@/lib/get-busuanzi-data";
-import logger from "@/lib/logger";
+import logger, { type LogStep } from "@/lib/logger";
 import { getRedis } from "@/storage";
 
 const pendingUV = new Map<string, Promise<number>>();
@@ -15,11 +15,22 @@ const fillUV = `
   return ARGV[1]
 `;
 
-async function cacheSiteUV(key: string, host: string, protocol: string) {
-  const uv = await getBusuanziSiteUVData(host, protocol).catch((error) => {
-    logger.error("Failed to load site UV", String(error));
-    return 0;
-  });
+async function cacheSiteUV(
+  key: string,
+  host: string,
+  protocol: string,
+  logStep: LogStep,
+) {
+  logStep("Fetching historical UV from Busuanzi");
+  const uv = await getBusuanziSiteUVData(host, protocol, logStep).catch(
+    (error) => {
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      logger.error("Failed to load site UV", errorName);
+      logStep("Using zero fallback for historical UV", { error: errorName });
+      return 0;
+    },
+  );
+  logStep("Writing historical UV cache if empty");
   const redis = await getRedis();
   const stored = await redis.eval(fillUV, {
     keys: [key],
@@ -28,13 +39,23 @@ async function cacheSiteUV(key: string, host: string, protocol: string) {
   return Number(stored);
 }
 
-export function loadSiteUV(key: string, host: string, protocol: string) {
+export async function loadSiteUV(
+  key: string,
+  host: string,
+  protocol: string,
+  logStep: LogStep,
+) {
+  // Concurrent requests for this site share one upstream lookup and cache fill.
   let pending = pendingUV.get(key);
   if (!pending) {
-    pending = cacheSiteUV(key, host, protocol).finally(() =>
+    pending = cacheSiteUV(key, host, protocol, logStep).finally(() =>
       pendingUV.delete(key),
     );
     pendingUV.set(key, pending);
+  } else {
+    logStep("Waiting for in-flight historical UV lookup");
   }
-  return pending;
+  const uv = await pending;
+  logStep("Historical UV ready");
+  return uv;
 }

@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import { EXPIRATION_TIME_POST } from "@/lib/get-busuanzi-data";
-import logger from "@/lib/logger";
+import { createTrace, type LogStep } from "@/lib/logger";
 import { getRedis } from "@/storage";
 
 export const maxDuration = 300;
@@ -23,26 +23,42 @@ interface RedisRequest {
   cursor?: string | number;
 }
 
-async function readVisitors(key?: string, cursor?: string | number) {
+async function readVisitors(
+  logStep: LogStep,
+  key?: string,
+  cursor?: string | number,
+) {
   try {
     if (typeof key !== "string") throw new TypeError("Invalid argument type");
+    logStep("Acquiring Redis connection");
     const redis = await getRedis();
     const options = { COUNT: 1000 };
     if (cursor !== undefined) {
+      logStep("Scanning one Redis visitor page");
       const page = await redis.sScan(key, String(cursor), options);
+      logStep("Redis visitor page read", {
+        members: page.members.length,
+        hasMore: page.cursor !== "0",
+      });
       return { ips: page.members, cursor: page.cursor, success: true };
     }
 
     // Calls without a cursor retain the original, complete response.
     const ips: string[] = [];
     let next = "0";
+    let pages = 0;
+    // Reserve time within the Vercel budget to serialize the full response.
     const deadline = Date.now() + (maxDuration - 30) * 1000;
+    logStep("Scanning the full Redis visitor set");
     do {
       if (Date.now() >= deadline) throw new Error("Redis scan timed out");
       const page = await redis.sScan(key, next, options);
       ips.push(...page.members);
+      pages++;
       next = page.cursor;
     } while (next !== "0");
+    // Log a summary so large scans don't produce a line per page.
+    logStep("Full Redis visitor set read", { pages, members: ips.length });
     return { ips, success: true };
   } catch (error) {
     throw new Error(`【batchGetSets】key: ${key}; Error ${error}`);
@@ -68,54 +84,93 @@ function mSetData(data: Record<string, string | number>) {
 }
 
 export async function POST(request: NextRequest) {
-  const data: RedisRequest = (await request.json()) ?? {};
+  const trace = createTrace("POST /redis");
+  trace.step("Reading request JSON");
+  const data: RedisRequest =
+    (await request.json().catch((error: unknown) => {
+      trace.step("Request JSON could not be read");
+      trace.finish("error");
+      throw error;
+    })) ?? {};
+
+  // The production API uses the configured Redis URL as its credential.
+  const production = process.env.NODE_ENV === "production";
   if (
-    process.env.NODE_ENV === "production" &&
+    production &&
     (!data.REDIS_URL || data.REDIS_URL !== process.env.REDIS_URL)
   ) {
-    return Response.json(
-      { error: "Missing params REDIS_URL" },
-      { status: 403 },
+    trace.step("Redis API credential rejected");
+    return trace.response(
+      Response.json({ error: "Missing params REDIS_URL" }, { status: 403 }),
     );
   }
+  trace.step("Redis API credential check completed", { required: production });
 
   const { type, REDIS_KEY, REDIS_VALUE, redisData, cursor } = data;
   try {
     switch (type) {
-      case HandleTypes.GET_SETS:
-        return Response.json(await readVisitors(REDIS_KEY, cursor));
+      case HandleTypes.GET_SETS: {
+        trace.step("Validating Redis set read");
+        const result = await readVisitors(trace.step, REDIS_KEY, cursor);
+        return trace.response(Response.json(result));
+      }
       case HandleTypes.SET: {
+        trace.step("Validating single Redis write");
         if (typeof REDIS_KEY !== "string")
           throw new TypeError("Invalid argument type");
         checkValue(REDIS_VALUE);
+        trace.step("Acquiring Redis connection");
         const redis = await getRedis();
+        trace.step("Writing a Redis key with expiration");
         await redis.set(REDIS_KEY, REDIS_VALUE, { expiration });
+        trace.step("Single Redis write completed");
         break;
       }
       case HandleTypes.SET_ALL:
       case HandleTypes.SET_ALL_EX: {
+        trace.step("Validating Redis batch write", {
+          expires: type === HandleTypes.SET_ALL_EX,
+        });
         if (!redisData) throw new Error("handleSetRedis: redisData is missing");
+        trace.step("Acquiring Redis connection");
         const redis = await getRedis();
         if (type === HandleTypes.SET_ALL) {
+          // Legacy MSET accepts string values and writes without expiration.
+          trace.step("Writing Redis batch with MSET");
           await redis.mSet(mSetData(redisData));
+          trace.step("Redis MSET completed");
           break;
         }
+        // Queue the expiring writes and apply them in a single transaction.
+        trace.step("Preparing Redis batch with expiration");
         const multi = redis.multi();
         try {
-          for (const [key, value] of Object.entries(redisData)) {
+          const entries = Object.entries(redisData);
+          for (const [key, value] of entries) {
             checkValue(value);
             multi.set(key, value, { expiration });
           }
+          trace.step("Executing expiring Redis batch", {
+            keys: entries.length,
+          });
           await multi.exec();
+          trace.step("Expiring Redis batch completed");
         } catch (error) {
           throw new Error(`handleSetRedis: in batch exec -> ${error}`);
         }
         break;
       }
+      default:
+        // The legacy handler acknowledges unrecognized operation types.
+        trace.step("Skipped unrecognized Redis operation");
     }
-    return Response.json({ success: true, message: "OK" });
+    return trace.response(Response.json({ success: true, message: "OK" }));
   } catch (error) {
-    logger.error("Redis request failed", type, String(error));
-    return Response.json({ error: `Server Error: ${error}` }, { status: 500 });
+    trace.step("Redis operation failed", {
+      error: error instanceof Error ? error.name : "UnknownError",
+    });
+    return trace.response(
+      Response.json({ error: `Server Error: ${error}` }, { status: 500 }),
+    );
   }
 }

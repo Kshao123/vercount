@@ -1,20 +1,28 @@
-// 只记录 post 的，加上 html 的，再将 index.html replace
+// 普通同步和手动初始化共享采集逻辑。这里仅访问站点地图和不算子。
 import * as cheerio from "cheerio";
 import fs from "fs/promises";
 import path from "path";
-import { redisHandler } from "./services.mjs";
-import { DevelopmentSiteCOUNTS } from "./constants.mjs";
+import { DevelopmentSiteCOUNTS, isSyncDevelopment } from "./constants.mjs";
 
 export const SITE_MAP = "sitemap.xml";
 export const COUNTS = "counts.json";
 export const BUSUANZI_URL =
   "https://busuanzi.ibruce.info/busuanzi?jsonpCallback=BusuanziCallback_777487655111";
-const isProduction = process.env.NODE_ENV === "production";
-const isSyncDevelopment = Number(process.env.SYNC_DEV) === 1;
+// 沿用同步工作流的站点选择规则，非空 SITE_URL 会选中生产首页。
+const siteUrl =
+  process.env.SITE_URL || process.env.NODE_ENV === "production"
+    ? "https://ksh7.com/"
+    : "http://local.ksh7.com:4000/";
+export const siteHost = new URL(siteUrl).host;
+
+export function getOriginSiteData() {
+  return fetchBusuanziData(BUSUANZI_URL, {
+    Referer: siteUrl,
+    Cookie: "busuanziId=89D15D1F66D2494F91FB315545BF9C2A",
+  });
+}
 
 export const __dirname = import.meta.dirname;
-
-console.log(__dirname, "__dirname");
 
 export async function saveFile(name, value) {
   await fs.writeFile(path.join(__dirname, `./files/${name}`), value, "utf8");
@@ -28,31 +36,34 @@ function getRedisKey(url) {
   const urlConstants = new URL(url);
   const { host, pathname, protocol } = urlConstants;
   const realPath = pathname.replace(/\/index(\.html?\/?)$/i, "");
-  // return [`live_page_pv:${host}${realPath}`, host, pathname, protocol];
   return [`page_pv:${host}${realPath}`, host, pathname, protocol];
 }
 
 export async function fetchBusuanziData(url, headers) {
+  // 定时采集有独立的重试节奏。每次失败后都等待 1 秒，包括最后一次。
   const MAX_RETRIES = 3;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    console.log(headers?.Referer, attempt, "fetchBusuanziData");
+    let status;
     try {
       const response = await fetch(url, {
         method: "GET",
         headers,
       });
-      if (response.ok) {
-        const dataStr = await response.text();
-        const dataDict = JSON.parse(dataStr.substring(34, dataStr.length - 13));
-        console.log(dataDict, headers?.Referer, "fetchBusuanziData");
-        return dataDict;
-      } else {
-        console.log(`Non-200 response: ${response.status}`, headers?.Referer);
-        throw new Error(`Non-200 response: ${response.status}[from-throw]`);
-      }
+      status = response.status;
+      if (!response.ok) throw new Error("Busuanzi HTTP error");
+      const dataStr = await response.text();
+      // 按固定 JSONP 回调格式去掉前缀和后缀，再解析统计结果。
+      return JSON.parse(dataStr.substring(34, dataStr.length - 13));
     } catch (e) {
-      console.error(`Attempt ${attempt + 1} failed: ${e}`, headers?.Referer);
-      await new Promise((resolve) => setTimeout(resolve, 1000)); // Sleep for 1 second
+      const exhausted = attempt + 1 === MAX_RETRIES;
+      console[exhausted ? "error" : "warn"]("[sync] 不算子请求失败", {
+        page: headers?.Referer?.split(/[?#]/, 1)[0],
+        attempt: attempt + 1,
+        status,
+        error: e.name,
+        exhausted,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }
   return null;
@@ -69,54 +80,50 @@ function parseUrlsFromSiteMap(sitemap) {
     })
     .get();
 
+  // 开发轮只采集文章和早期使用年月路径的页面，生产轮处理完整站点地图。
   urls = isSyncDevelopment
-    // bdy and bilibili
     ? urls.filter((url) => url.includes("post") || url.includes("/2020/04"))
     : urls;
 
-  // console.log(urls.length, urls.filter((url) => url.includes("post")).length, 'sitemap');
-  const filteredUrls = urls
-    // .filter((url) => url.includes("post"))
-    .map((url) => {
-      const nextUrl = isSyncDevelopment
-        ? url.replace("https://ksh7.com", "http://local.ksh7.com:4000")
-        : url;
-      return [
-        nextUrl,
-        // `${url}index.html`,
-      ];
-    });
-
-  return filteredUrls;
+  return urls.map((url) => {
+    const nextUrl = isSyncDevelopment
+      ? url.replace("https://ksh7.com", "http://local.ksh7.com:4000")
+      : url;
+    return [nextUrl];
+  });
 }
 
 export async function getPostUrls(sitemap = "https://ksh7.com/sitemap.xml") {
+  let status;
   try {
     const response = await fetch(sitemap);
+    status = response.status;
     if (!response.ok) {
       throw new Error(`Failed to fetch sitemap: ${response.status}`);
     }
     const dataStr = await response.text();
-    // await saveFile(SITE_MAP, dataStr);
     return parseUrlsFromSiteMap(dataStr);
   } catch (error) {
-    console.log("get site map error", error);
+    console.error("[sync] 站点地图读取失败", { error: error.name, status });
   }
 }
 
 /**
- * 当前 count 逻辑是，获取 不算子 之前的数据存为 before 使用 live 做 key
- * 自己计数的做为当前的，为 after，返回两者相加的数据
- * 缓存都是 30 天
+ * 按站点地图顺序启动请求。生产环境同时查询原路径与 index.html，开发环境
+ * 只查询原路径。页间等待从发起请求开始计算，慢请求可能与后续页面重叠。
  */
 async function updateCountLoop(urls) {
   const countEntries = {};
-  const delayTime = 2000; // 1 秒，单位为毫秒
+  const delayTime = 2000;
 
   for (let i = 0; i < urls.length; i++) {
-    const current = urls[i];
-    const [url, htmlUrl] = current;
+    const [url] = urls[i];
     const [key, host, path, protocol] = getRedisKey(url);
+    console.info("[sync] 开始采集页面", {
+      page: i + 1,
+      total: urls.length,
+      path,
+    });
     const getHeaders = (isHtml) => {
       return {
         Referer: isHtml
@@ -132,7 +139,6 @@ async function updateCountLoop(urls) {
     if (!isSyncDevelopment) {
       item.htmlPv = fetchBusuanziData(BUSUANZI_URL, getHeaders(true)).then(
         (res) => {
-          console.log(res, `htmlPv set from ${key}`);
           countEntries[key].htmlPv = res?.page_pv;
         },
       );
@@ -140,17 +146,15 @@ async function updateCountLoop(urls) {
 
     item.rootPagePv = fetchBusuanziData(BUSUANZI_URL, getHeaders()).then(
       (res) => {
-        console.log(res, `rootPagePv set from ${key}`);
         countEntries[key].rootPagePv = res?.page_pv;
       },
     );
 
-    // 每两个迭代后延迟 1 秒
-    // if ((i + 1) % 2 === 0) {
+    // 每页均等待 2 秒，避免短时间集中请求不算子。
     await new Promise((resolve) => setTimeout(() => resolve(), delayTime));
-    // }
   }
 
+  // 部分请求仍在执行，先等待对应 Promise 完成，再计算每个页面的总 PV。
   const errorPageKeys = [];
 
   for (const key in countEntries) {
@@ -182,31 +186,21 @@ async function updateCountLoop(urls) {
     }
   }
 
-  console.log(errorPageKeys, "errorPageKeys");
-  
-  if (errorPageKeys?.length && !isSyncDevelopment) {
-    await saveFile('errorPageKeys.json', JSON.stringify({
-      date: new Date().toISOString(),
-      errorPageKeys,
-    }))
+  if (errorPageKeys.length) {
+    console.warn("[sync] 页面请求异常", { count: errorPageKeys.length });
   }
-  
+
+  if (errorPageKeys?.length && !isSyncDevelopment) {
+    await saveFile(
+      "errorPageKeys.json",
+      JSON.stringify({
+        date: new Date().toISOString(),
+        errorPageKeys,
+      }),
+    );
+  }
+
   return countEntries;
-}
-
-async function transformCountData(counts) {
-  return Object.entries(counts).reduce((acc, item) => {
-    const [key, countItem] = item;
-    acc[key] = countItem.pagePv;
-    return acc;
-  }, {});
-}
-
-async function setRedisKv(data) {
-  await redisHandler({
-    redisData: data,
-    type: 52,
-  });
 }
 
 /**
@@ -227,37 +221,46 @@ export async function migrateLocal() {
   // const counts = JSON.parse(await getFile(COUNTS));
   // console.log(counts);
 
-  // 将 busaunzi 的数据转为 redis 格式
-  // const redisData = await transformCountData(counts);
-
-  // console.log(redisData);
-  // await setRedisKv(redisData);
-
   console.log("migrate done");
 }
 
 // migrateLocal();
 
-export async function migrateOnline(config) {
-  const { sitemap } = config || {};
-
+export async function collectPageCounts({
+  sitemap,
+  forInitialization = false,
+} = {}) {
   const filteredUrls = await getPostUrls(sitemap);
+  if (!filteredUrls) throw new Error("Sitemap unavailable");
+  console.info("[sync] 站点地图解析完成", { pages: filteredUrls.length });
 
-  const counts = await updateCountLoop(filteredUrls);
-  await saveFile(
-    isSyncDevelopment ? DevelopmentSiteCOUNTS : COUNTS,
-    JSON.stringify(counts),
-  );
+  if (forInitialization) {
+    // 与 /log 的计数键对齐。例如 /about/index.html 归入 /about/，
+    // 再由采集循环查询目录和 index.html 各一次。普通同步保留原快照键名。
+    const pages = new Set();
+    for (const [url] of filteredUrls) {
+      const page = new URL(url);
+      const host = page.host.replace("www.ksh7.com", "ksh7.com");
+      if (host !== siteHost) throw new Error("Unexpected sitemap host");
+      const path = page.pathname.replace(/\/index(\.html?\/?)$/i, "/");
+      pages.add(`${page.protocol}//${host}${path}`);
+    }
+    return updateCountLoop(Array.from(pages, (url) => [url]));
+  }
+  return updateCountLoop(filteredUrls);
+}
 
-  console.log(counts, "counts in migrateOnline");
+export async function migrateOnline(config) {
+  const counts = await collectPageCounts(config);
+  const file = isSyncDevelopment ? DevelopmentSiteCOUNTS : COUNTS;
+  await saveFile(file, JSON.stringify(counts));
+  console.info("[sync] 页面快照已保存", { file });
 
-  // 将 busaunzi 的数据转为 redis 格式
-  const redisData = await transformCountData(counts);
-
-  console.log(redisData, "redisData in migrateOnline");
-  await setRedisKv(redisData);
-
-  console.log("migrate done");
+  const pages = Object.values(counts);
+  const missing = pages.filter(
+    ({ pagePv }) => pagePv == null || Number.isNaN(pagePv),
+  ).length;
+  return { total: pages.length, missing };
 }
 
 // migrate();

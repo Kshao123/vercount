@@ -28,4 +28,43 @@ const logger = {
   // Add other logging levels if needed
 };
 
+type StepDetails = Record<string, string | number | boolean>;
+
+export type LogStep = (name: string, details?: StepDetails) => void;
+
+// Emit the full timeline in one line to limit log volume on hot routes.
+export function createTrace(operation: string) {
+  const startedAt = performance.now();
+  const steps: { name: string; elapsedMs: number; details?: StepDetails }[] =
+    [];
+
+  const step: LogStep = (name, details) => {
+    steps.push({
+      name,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      details,
+    });
+  };
+
+  function finish(level: "info" | "warn" | "error", message = operation) {
+    logger[level](
+      message,
+      JSON.stringify({
+        operation,
+        durationMs: Math.round(performance.now() - startedAt),
+        steps,
+      }),
+    );
+  }
+
+  function response<T extends Response>(result: T): T {
+    const { status } = result;
+    step("Response prepared", { status });
+    finish(status >= 500 ? "error" : status >= 400 ? "warn" : "info");
+    return result;
+  }
+
+  return { step, finish, response };
+}
+
 export default logger;

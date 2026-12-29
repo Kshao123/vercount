@@ -70,7 +70,7 @@ export async function syncToGist(gistId, localFiles, options = {}) {
   if (!gist) {
     // 创建新 Gist
     gist = await createGist(fileContents, description, isPublic);
-    console.log(`Created new Gist: ${gist.html_url}`);
+    console.info("[sync] 已新建 Gist", { files: Object.keys(fileContents).length });
     return gist;
   }
 
@@ -94,9 +94,13 @@ export async function syncToGist(gistId, localFiles, options = {}) {
   // 执行更新
   if (Object.keys(filesUpdate).length > 0) {
     await updateGist(gistId, filesUpdate);
-    console.log(`Successfully updated Gist: ${gist.html_url}`);
+    const deleted = Object.values(filesUpdate).filter((file) => file === null).length;
+    console.info("[sync] Gist 更新完成", {
+      written: Object.keys(filesUpdate).length - deleted,
+      deleted,
+    });
   } else {
-    console.log("Gist is already up-to-date");
+    console.info("[sync] Gist 文件内容一致，跳过更新");
   }
 
   return await getGist(gistId);

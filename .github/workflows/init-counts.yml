@@ -1,0 +1,44 @@
+name: Initialize Redis Counts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: initialize-redis-counts
+  cancel-in-progress: false
+
+jobs:
+  initialize:
+    if: github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # 两轮依次采集，沿用普通同步的页面请求间隔。
+      - name: Initialize production counts
+        env:
+          NODE_ENV: production
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+        run: node ./src/utils/init-counts.mjs
+
+      - name: Initialize development counts
+        env:
+          NODE_ENV: development
+          SYNC_DEV: 1
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+        run: node ./src/utils/init-counts.mjs
